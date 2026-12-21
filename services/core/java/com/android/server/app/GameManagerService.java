@@ -67,6 +67,8 @@ import android.os.Environment;
 import android.os.FileUtils;
 import android.os.Handler;
 import android.os.IBinder;
+import android.os.IServiceCallback;
+import android.os.ServiceManager;
 import android.os.Looper;
 import android.os.Message;
 import android.os.PermissionEnforcer;
@@ -120,6 +122,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import vendor.lineage.framepolicy.GameSession;
+import vendor.lineage.framepolicy.IFramePolicy;
+
 /**
  * Service to manage game related features.
  *
@@ -151,6 +156,7 @@ public final class GameManagerService extends IGameManagerService.Stub {
             "debug.graphics.game_default_frame_rate.disabled";
     static final String PROPERTY_RO_SURFACEFLINGER_GAME_DEFAULT_FRAME_RATE =
             "ro.surface_flinger.game_default_frame_rate_override";
+    static final String PROPERTY_PERSIST_FEAS_GAMES = "persist.sys.feas.games";
 
     private static final String PACKAGE_NAME_MSG_KEY = "packageName";
     private static final String USER_ID_MSG_KEY = "userId";
@@ -195,6 +201,11 @@ public final class GameManagerService extends IGameManagerService.Stub {
     private final Set<Integer> mNonGameForegroundUids = new HashSet<>();
     private final GameManagerServiceSystemPropertiesWrapper mSysProps;
     private float mGameDefaultFrameRateValue;
+    private final Object mFeasGamesLock = new Object();
+    @GuardedBy("mFeasGamesLock")
+    private String mCachedFeasGamesProp = "";
+    @GuardedBy("mFeasGamesLock")
+    private final ArrayMap<String, Integer> mCustomFeasGameModes = new ArrayMap<>();
 
     @VisibleForTesting
     static class Injector {
@@ -1041,6 +1052,44 @@ public final class GameManagerService extends IGameManagerService.Stub {
         return config.getAvailableGameModes();
     }
 
+    private @GameMode int getCustomFeasGameMode(String packageName) {
+        if (TextUtils.isEmpty(packageName)) {
+            return GameManager.GAME_MODE_UNSUPPORTED;
+        }
+        final String raw = mSysProps.get(PROPERTY_PERSIST_FEAS_GAMES, "");
+        synchronized (mFeasGamesLock) {
+            if (!raw.equals(mCachedFeasGamesProp)) {
+                mCachedFeasGamesProp = raw;
+                mCustomFeasGameModes.clear();
+                if (!TextUtils.isEmpty(raw)) {
+                    for (String token : raw.split(",")) {
+                        final String trimmed = token.trim();
+                        if (trimmed.isEmpty()) {
+                            continue;
+                        }
+                        String pkg = trimmed;
+                        int mode = GameManager.GAME_MODE_STANDARD;
+                        final int colonIdx = trimmed.indexOf(':');
+                        if (colonIdx > 0) {
+                            pkg = trimmed.substring(0, colonIdx).trim();
+                            final String modeToken = trimmed.substring(colonIdx + 1).trim();
+                            if ("perf".equalsIgnoreCase(modeToken) || "2".equals(modeToken)) {
+                                mode = GameManager.GAME_MODE_PERFORMANCE;
+                            } else if ("bat".equalsIgnoreCase(modeToken) || "3".equals(modeToken)) {
+                                mode = GameManager.GAME_MODE_BATTERY;
+                            }
+                        }
+                        if (!pkg.isEmpty()) {
+                            mCustomFeasGameModes.put(pkg, mode);
+                        }
+                    }
+                }
+            }
+            final Integer customMode = mCustomFeasGameModes.get(packageName);
+            return customMode != null ? customMode : GameManager.GAME_MODE_UNSUPPORTED;
+        }
+    }
+
     private boolean isPackageGame(String packageName, @UserIdInt int userId) {
         try {
             final ApplicationInfo applicationInfo = mPackageManager
@@ -1589,6 +1638,7 @@ public final class GameManagerService extends IGameManagerService.Stub {
         mPowerManagerInternal.setPowerMode(Mode.GAME_LOADING, false);
         Slog.v(TAG, "Game power mode OFF (game manager service start/restart)");
         mPowerManagerInternal.setPowerMode(Mode.GAME, false);
+        registerFramePolicy();
 
         mGameDefaultFrameRateValue = (float) mSysProps.getInt(
                 PROPERTY_RO_SURFACEFLINGER_GAME_DEFAULT_FRAME_RATE, 60);
@@ -1715,12 +1765,14 @@ public final class GameManagerService extends IGameManagerService.Stub {
             // TODO: reset Angle intervention here once implemented
             if (packageConfig == null) {
                 Slog.v(TAG, "Package configuration not found for " + packageName);
+                syncForegroundFeasState();
                 return;
             }
         } else {
             updateFps(packageConfig, packageName, gameMode, userId);
         }
         updateUseAngle(packageName, gameMode);
+        syncForegroundFeasState();
     }
 
     /**
@@ -2250,6 +2302,122 @@ public final class GameManagerService extends IGameManagerService.Stub {
         nativeSetGameDefaultFrameRateOverride(uid, frameRate);
     }
 
+    // All binder and session changes are serialized on the settings handler.
+    private volatile IFramePolicy mFramePolicy;
+    // Whether the service is known to hold no session. Only used on the settings handler.
+    private boolean mSessionCleared;
+    private final Runnable mPublishSession = this::publishForegroundSession;
+
+    private void registerFramePolicy() {
+        final String name = IFramePolicy.DESCRIPTOR + "/default";
+        if (!ServiceManager.isDeclared(name)) return;
+        try {
+            ServiceManager.registerForNotifications(name, new IServiceCallback.Stub() {
+                @Override
+                public void onRegistration(String instance, IBinder binder) {
+                    mHandler.post(() -> {
+                        mFramePolicy = IFramePolicy.Stub.asInterface(binder);
+                        // It may still hold a session from before system_server restarted.
+                        mSessionCleared = false;
+                        publishForegroundSession();
+                    });
+                }
+            });
+        } catch (RemoteException e) {
+            Slog.w(TAG, "Cannot observe frame policy service", e);
+        }
+    }
+
+    private void syncForegroundFeasState() {
+        if (mFramePolicy == null) return;
+        mHandler.removeCallbacks(mPublishSession);
+        mHandler.post(mPublishSession);
+    }
+
+    private void setFeasGameState(int uid, int gameMode, int fpsOverride) {
+        try {
+            if (uid == 0) {
+                // Switching between ordinary apps ends up here every time.
+                if (!mSessionCleared) {
+                    mFramePolicy.clearGameSession();
+                    mSessionCleared = true;
+                }
+                return;
+            }
+            mSessionCleared = false;
+            GameSession session = new GameSession();
+            session.uid = uid;
+            session.gameMode = gameMode;
+            session.targetFps = fpsOverride;
+            mFramePolicy.setGameSession(session);
+        } catch (RemoteException e) {
+            // A new registration will trigger a fresh snapshot.
+            mFramePolicy = null;
+            Slog.w(TAG, "Failed to publish foreground game", e);
+        }
+    }
+
+    private void publishForegroundSession() {
+        if (mFramePolicy == null) return;
+        int activeGameUid = 0;
+        synchronized (mUidObserverLock) {
+            // Global CPU limits are inappropriate for ambiguous multi-window sessions.
+            if (mGameForegroundUids.size() + mNonGameForegroundUids.size() == 1) {
+                activeGameUid = (mGameForegroundUids.isEmpty()
+                        ? mNonGameForegroundUids : mGameForegroundUids).iterator().next();
+            }
+        }
+
+        if (activeGameUid <= 0) {
+            setFeasGameState(0, 0, 0);
+            return;
+        }
+
+        final int userId = UserHandle.getUserId(activeGameUid);
+        final String[] packages = mPackageManager.getPackagesForUid(activeGameUid);
+        String gamePkg = null;
+        boolean isSystemCategoryGame = false;
+        if (packages != null) {
+            for (String pkg : packages) {
+                if (isPackageGame(pkg, userId)) {
+                    gamePkg = pkg;
+                    isSystemCategoryGame = true;
+                    break;
+                }
+                if (gamePkg == null
+                        && getCustomFeasGameMode(pkg) != GameManager.GAME_MODE_UNSUPPORTED) {
+                    gamePkg = pkg;
+                }
+            }
+        }
+
+        int gameMode = GameManager.GAME_MODE_STANDARD;
+        int fpsOverride = 0;
+        if (gamePkg != null) {
+            final int customMode = getCustomFeasGameMode(gamePkg);
+            if (!isSystemCategoryGame && customMode != GameManager.GAME_MODE_UNSUPPORTED) {
+                gameMode = customMode;
+            } else {
+                gameMode = getGameModeFromSettingsUnchecked(gamePkg, userId);
+                if (gameMode == GameManager.GAME_MODE_UNSUPPORTED) {
+                    gameMode = customMode != GameManager.GAME_MODE_UNSUPPORTED
+                            ? customMode : GameManager.GAME_MODE_STANDARD;
+                }
+                if (gameMode != GameManager.GAME_MODE_STANDARD) {
+                    final GamePackageConfiguration pkgConfig = getConfig(gamePkg, userId);
+                    if (pkgConfig != null && !pkgConfig.willGamePerformOptimizations(gameMode)) {
+                        final GamePackageConfiguration.GameModeConfiguration modeConfig =
+                                pkgConfig.getGameModeConfiguration(gameMode);
+                        if (modeConfig != null && modeConfig.getFps() > 0) {
+                            fpsOverride = modeConfig.getFps();
+                        }
+                    }
+                }
+            }
+        }
+        setFeasGameState(gamePkg == null ? 0 : activeGameUid, gameMode, fpsOverride);
+    }
+
     private float getGameDefaultFrameRate(boolean isEnabled) {
         return isEnabled ? mGameDefaultFrameRateValue : 0.0f;
     }
@@ -2293,9 +2461,7 @@ public final class GameManagerService extends IGameManagerService.Stub {
     final class MyUidObserver extends UidObserver {
         @Override
         public void onUidGone(int uid, boolean disabled) {
-            synchronized (mUidObserverLock) {
-                handleUidMovedOffTop(uid);
-            }
+            handleUidMovedOffTop(uid);
         }
 
         @Override
@@ -2325,36 +2491,41 @@ public final class GameManagerService extends IGameManagerService.Stub {
                         mPowerManagerInternal.setPowerMode(Mode.GAME, false);
                     }
                     mNonGameForegroundUids.add(uid);
-                    return;
+                } else {
+                    if (mGameForegroundUids.isEmpty() && mNonGameForegroundUids.isEmpty()) {
+                        Slog.v(TAG, "Game power mode ON (first game in foreground)");
+                        mPowerManagerInternal.setPowerMode(Mode.GAME, true);
+                    }
+                    final boolean isGameDefaultFrameRateDisabled =
+                            mSysProps.getBoolean(
+                                    PROPERTY_DEBUG_GFX_GAME_DEFAULT_FRAME_RATE_DISABLED, false);
+                    setGameDefaultFrameRateOverride(uid,
+                            getGameDefaultFrameRate(!isGameDefaultFrameRateDisabled));
+                    mGameForegroundUids.add(uid);
                 }
-                if (mGameForegroundUids.isEmpty() && mNonGameForegroundUids.isEmpty()) {
-                    Slog.v(TAG, "Game power mode ON (first game in foreground)");
-                    mPowerManagerInternal.setPowerMode(Mode.GAME, true);
-                }
-                final boolean isGameDefaultFrameRateDisabled =
-                        mSysProps.getBoolean(
-                                PROPERTY_DEBUG_GFX_GAME_DEFAULT_FRAME_RATE_DISABLED, false);
-                setGameDefaultFrameRateOverride(uid,
-                        getGameDefaultFrameRate(!isGameDefaultFrameRateDisabled));
-                mGameForegroundUids.add(uid);
             }
+            syncForegroundFeasState();
         }
 
         private void handleUidMovedOffTop(int uid) {
+            boolean foregroundChanged = false;
             synchronized (mUidObserverLock) {
                 if (mGameForegroundUids.contains(uid)) {
-                    mGameForegroundUids.remove(uid);
+                    foregroundChanged = mGameForegroundUids.remove(uid);
                     if (mGameForegroundUids.isEmpty() && mNonGameForegroundUids.isEmpty()) {
                         Slog.v(TAG, "Game power mode OFF (no games in foreground)");
                         mPowerManagerInternal.setPowerMode(Mode.GAME, false);
                     }
                 } else if (mNonGameForegroundUids.contains(uid)) {
-                    mNonGameForegroundUids.remove(uid);
+                    foregroundChanged = mNonGameForegroundUids.remove(uid);
                     if (mNonGameForegroundUids.isEmpty() && !mGameForegroundUids.isEmpty()) {
                         Slog.v(TAG, "Game power mode ON (only games in foreground)");
                         mPowerManagerInternal.setPowerMode(Mode.GAME, true);
                     }
                 }
+            }
+            if (foregroundChanged) {
+                syncForegroundFeasState();
             }
         }
     }
